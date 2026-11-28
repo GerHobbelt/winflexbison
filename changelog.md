@@ -4,6 +4,46 @@
   * 2.4.x versions include bison version 2.7
   * 2.5.x versions include bison version 3.x
   
+### unreleased
+  * fixed win_bison not finding its data directory when started through a
+    symbolic link, e.g. the links winget creates in its Links folder (#97)
+  * fixed YYPTRDIFF_T being 32-bit in generated parsers on x64: MSVC exposes
+    PTRDIFF_MAX only through <stdint.h>, which the skeleton reads only for
+    C99 and later, so the type fell back to long and every 64-bit build
+    warned C4244 on the parser stack size (#95)
+  * fixed C4244 in generated C++ scanners: yyFlexLexer::LexerInput returned
+    yyin.gcount() (a std::streamsize) as int, warning on every x64 build of a
+    non-interactive scanner (#73; same one-line cast upstream flex uses)
+  * win_bison now writes LF in generated files (parsers, headers, .output
+    reports, .dot graphs), matching upstream, instead of CRLF
+  * fixed garbled or blank source lines in win_bison caret diagnostics
+  * fixed stray "_m4eof" delimiter lines leaking into generated code and into
+    skeleton-emitted diagnostics
+  * fixed "bison: /dev/null: cannot open" appended to stderr by every run that
+    issued a diagnostic
+  * fixed win_bison --update/--fixit failing with "cannot backup: Permission
+    denied" when the rewritten grammar also produced a caret diagnostic
+  * win_flex/win_bison temp files are now delete-on-close, so they no longer
+    leak when the tool crashes or is killed
+  * fixed random failures when several win_flex/win_bison run concurrently, as
+    ninja/meson builds do: they picked the same %TEMP% file names and truncated
+    each other's files, so a run could die with "ERROR: end of file in string",
+    a crash, or silently wrong output (#86, #100; fix by @jonnysoe in #91)
+  * fixed Debug builds with USE_STATIC_RUNTIME=ON failing to link, and C++
+    sources being built against the wrong CRT
+  * build with /utf-8 so UTF-8 literals survive the MSVC execution charset
+  * restored flex.skl as the true source of skel.c: the --wincompat skeleton
+    block existed only in the generated skel.c, so regenerating the skeleton
+    the upstream way (mkskel.sh) silently dropped --wincompat
+  * MSVC warnings in vendored upstream code (gnulib, m4, bison) are now
+    disabled per target, so the warnings we can act on are no longer buried;
+    configure with -DWFB_VENDOR_WARNINGS=ON to see them again
+  * added a CTest suite -- the flex 2.6.4 suite, bison compile-run and
+    golden-diagnostic tests, and port-specific tests -- plus runtests.bat;
+    run as a gate on AppVeyor
+  * added the full bison GNU Autotest (776 groups) as an opt-in harness run
+    under MSYS2
+
 ### version 2.5.25
   * upgrade win_bison to version 3.8.2
   * upgrade m4 to version 1.4.19

@@ -7,6 +7,11 @@ find_program(POWERSHELL_EXE NAMES pwsh powershell)
 if(POWERSHELL_EXE)
     set(RUN_PARALLEL "${CMAKE_CURRENT_SOURCE_DIR}/run_parallel.ps1")
 
+    # Issues #86 / #100: concurrent invocations (ninja/meson) used to collide
+    # on %TEMP% names -- _tempnam() hands every process the same candidate name
+    # (~m4_in_2, ~0_flex_2, ...), so one run truncated another's file and it
+    # died with "ERROR: end of file in string", crashed, or wrote wrong output.
+    #
     # Resistance: sustained concurrent invocations must not collide on %TEMP%
     # files (per-process unique temp names + delete-on-close). The launcher
     # self-verifies correctness, real overlap, and temp cleanup. --header-file
@@ -37,6 +42,66 @@ if(POWERSHELL_EXE)
 else()
     message(STATUS "PowerShell not found; skipping winflexbison resistance tests")
 endif()
+
+# ---------------------------------------------------------------------------
+# Issue #97: WinGet symlinks the executables into its Links folder, away from
+# the installed payload. win_bison must follow the link to find data/ (its
+# skeletons); win_flex has no runtime data -- its skeleton is compiled in --
+# so it is here only to keep that true.
+#
+# Symlink creation is privileged on Windows unless Developer Mode is on, so
+# these skip on a machine without it. A skip proves nothing: enable Developer
+# Mode before treating either as verified.
+foreach(tool bison flex)
+    if(tool STREQUAL "bison")
+        set(_exe win_bison)
+        set(_fixture "${CMAKE_CURRENT_SOURCE_DIR}/../bison/cases/calc.y")
+    else()
+        set(_exe win_flex)
+        set(_fixture "${CMAKE_CURRENT_SOURCE_DIR}/../flex/cases/basic_nr.l")
+    endif()
+
+    add_test(NAME winflexbison.${tool}_via_symlink
+        COMMAND ${CMAKE_COMMAND}
+            -DTEST_EXE=$<TARGET_FILE:${_exe}>
+            "-DSCRATCH=${CMAKE_CURRENT_BINARY_DIR}/symlink_${tool}"
+            "-DFIXTURE=${_fixture}"
+            -DMODE=${tool}
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/run_symlink_test.cmake")
+    set_tests_properties(winflexbison.${tool}_via_symlink PROPERTIES
+        SKIP_REGULAR_EXPRESSION "SKIP:" LABELS "winflexbison")
+endforeach()
+
+# ---------------------------------------------------------------------------
+# Generated output must be LF, never CRLF. This guarantee shipped in 2.5.16 and
+# was silently lost by the bison 3.3.1 re-vendor for 2.5.17, then stayed lost
+# through 2.5.25 -- nothing in CI could see it, because the golden-diff harness
+# normalizes CRLF away and the autotest that would catch it is non-gating. This
+# is the gate; see run_eol_test.cmake for the full history. It runs in every
+# cell, needs nothing but CMake, and cannot skip.
+foreach(tool bison flex)
+    set(_crlf_arg)
+    if(tool STREQUAL "bison")
+        set(_exe win_bison)
+        set(_fixture "${CMAKE_CURRENT_SOURCE_DIR}/../bison/cases/calc.y")
+        # Second pass: a Windows-authored (CRLF) grammar must not leak CRs.
+        set(_crlf_arg "-DFIXTURE_CRLF=${CMAKE_CURRENT_SOURCE_DIR}/cases/crlf_input.y")
+    else()
+        set(_exe win_flex)
+        set(_fixture "${CMAKE_CURRENT_SOURCE_DIR}/../flex/cases/basic_nr.l")
+    endif()
+
+    add_test(NAME winflexbison.${tool}_output_is_lf
+        COMMAND ${CMAKE_COMMAND}
+            -DTEST_EXE=$<TARGET_FILE:${_exe}>
+            "-DSCRATCH=${CMAKE_CURRENT_BINARY_DIR}/eol_${tool}"
+            "-DFIXTURE=${_fixture}"
+            ${_crlf_arg}
+            -DMODE=${tool}
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/run_eol_test.cmake")
+    set_tests_properties(winflexbison.${tool}_output_is_lf PROPERTIES
+        LABELS "winflexbison")
+endforeach()
 
 # ---------------------------------------------------------------------------
 # Issue #39: a CMake build with USE_STATIC_RUNTIME=ON must not pull in the
