@@ -103,6 +103,22 @@ main (int argc, char *argv[])
       }
   }
 
+  /* Windows port, KNOWN GAP: setlocale (LC_ALL, "") above follows the system
+     ANSI code page and, unlike POSIX, ignores LC_ALL/LC_CTYPE/LANG. MB_CUR_MAX
+     therefore stays 1, mbsnwidth () never decodes multibyte input, and caret
+     diagnostics are measured in BYTES -- "d: {éééééééééééé}" reports columns
+     4-29 (24 bytes) where upstream reports 4-17 (12 characters).  This is what
+     diagnostics.at's multibyte groups (149, 150, 152) fail on; they only run
+     where en_US.UTF-8 exists, so they skip on distros carrying only C.UTF-8.
+
+     Forcing setlocale (LC_CTYPE, ".UTF-8") from the environment does fix the
+     columns, but it also flips quotearg's locale_quoting_style: gettext_quote ()
+     returns U+2018/U+2019 once locale_charset () reports UTF-8, so error
+     messages print ‘x’ where the suite expects 'x', breaking six groups (148,
+     153, 155-158) that pass today.  Net worse, so it is not applied.  Resolve
+     the quoting side first -- upstream runs those groups under a UTF-8 locale
+     and still expects ASCII quotes, which is not yet understood.  */
+
   atexit (close_stdout);
 
   glyphs_init ();
