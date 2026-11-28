@@ -15,13 +15,14 @@ environment:
     - VSVERSION: "17 2022"
     - VSVERSION: "16 2019"
       APPVEYOR_BUILD_WORKER_IMAGE: Visual Studio 2019
-    - VSVERSION: "15 2017"
-      APPVEYOR_BUILD_WORKER_IMAGE: Visual Studio 2017
-      
-matrix:
-  exclude:
-    - VSVERSION: "17 2022"
-      platform: Win32
+
+# No matrix exclusions: both toolchains build x64 and Win32 (8 jobs).
+#
+# VS2026 was tried and removed. The "Visual Studio 2026" worker image exists and
+# ships MSBuild 18.7.8, but its CMake (4.1.2) has no "Visual Studio 18 2026"
+# generator -- its newest is "Visual Studio 17 2022" -- so every VS2026 job died
+# at configure with "Could not create named generator". Revisit when the image
+# carries a CMake that knows VS18, or drive it through Ninja instead.
 
 init:
   - cmake --version
@@ -37,8 +38,32 @@ before_build:
 build_script:
   - cmake --build . --config %configuration%
 
-after_build:
-  - cmake --build . --target package
+# The CTest gate runs in one cell only (VS2022 / x64 / Release). The test
+# executables are built in every cell regardless -- ALL_BUILD includes them --
+# so this costs test runtime, not build time. The second line makes every other
+# job say so out loud: a guarded step that silently never runs is the failure
+# mode worth designing against.
+test_script:
+  - if "%VSVERSION%"=="17 2022" if "%platform%"=="x64" if "%configuration%"=="Release" ctest --test-dir "%APPVEYOR_BUILD_FOLDER%\build" -C %configuration% --output-on-failure --no-tests=error
+  - if not "%VSVERSION%_%platform%_%configuration%"=="17 2022_x64_Release" echo [ctest] skipped for VS%VSVERSION% %platform% %configuration%
+
+# Packaging runs after the tests so a failing test aborts the build before a
+# zip exists. AppVeyor collects artifacts after after_test, so this still ships.
+# Path given explicitly rather than relying on before_build's `cd build` still
+# being in effect this late in the job.
+#
+# --config is REQUIRED: multi-config generators default to Debug, so without it
+# this step silently rebuilt the whole project (tests included) in Debug on top
+# of the real build -- roughly doubling every job.
+after_test:
+  - cmake --build "%APPVEYOR_BUILD_FOLDER%\build" --config %configuration% --target package
+  # TEMPORARY diagnostics: report what this image's WSL side offers, to decide
+  # whether tests/bison-autotest/ can run in CI. Runs last (after the real work
+  # and the package), in the single ctest cell, and `ver > nul` resets ERRORLEVEL
+  # so a missing or broken WSL can never fail the build. The `cd` is required:
+  # wsl inherits the working directory, and before_build left us in build/.
+  # Delete this line and ci-probe.sh once the autotest decision is made.
+  - if "%VSVERSION%_%platform%_%configuration%"=="17 2022_x64_Release" (cd /d "%APPVEYOR_BUILD_FOLDER%" & wsl -e bash ./tests/bison-autotest/ci-probe.sh & ver > nul)
 
 artifacts:
   - path: build/win_flex_bison*.zip
