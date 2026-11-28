@@ -11,6 +11,11 @@
     PTRDIFF_MAX only through <stdint.h>, which the skeleton reads only for
     C99 and later, so the type fell back to long and every 64-bit build
     warned C4244 on the parser stack size (#95)
+  * fixed 9 C4005 macro-redefinition warnings in every generated C++ scanner
+    built with MSVC: the scanner defined INT8_MIN and eight more limit macros,
+    then <iostream> pulled in the SDK's <stdint.h>, which defines them again.
+    Generated scanners now carry only the flex_int*_t typedefs, in a new
+    flex/src/flexint_shared.h, as upstream flex does since 2.6.4 (#29)
   * fixed C4244 in generated C++ scanners: yyFlexLexer::LexerInput returned
     yyin.gcount() (a std::streamsize) as int, warning on every x64 build of a
     non-interactive scanner (#73; same one-line cast upstream flex uses)
@@ -38,11 +43,27 @@
   * MSVC warnings in vendored upstream code (gnulib, m4, bison) are now
     disabled per target, so the warnings we can act on are no longer buried;
     configure with -DWFB_VENDOR_WARNINGS=ON to see them again
+  * the test targets now build with /WX, so a generated scanner or parser that
+    starts warning fails the build; configure with -DWFB_TESTS_WERROR=OFF to
+    turn that off. The tools themselves are not built with /WX
+  * win_bison --trace=automaton now prints goto_map values with %zu instead of
+    %ld, so values above 2^32 are no longer cut short on x64 (developer trace
+    output only)
+  * CMake 3.16 or newer is now required (was 3.10, though the build already
+    used commands that need 3.12); the inline/restrict compatibility defines
+    are now applied to C only, instead of being defined for every language and
+    undefined again in each C++ target
   * added a CTest suite -- the flex 2.6.4 suite, bison compile-run and
     golden-diagnostic tests, and port-specific tests -- plus runtests.bat;
     run as a gate on AppVeyor
   * added the full bison GNU Autotest (776 groups) as an opt-in harness run
     under MSYS2
+  * win_bison --version now reports Copyright (C) 2021, the year of the
+    bundled bison 3.8.2; the hand-written config.h still said 2020
+  * README now states what the shipped binaries actually contain: both
+    win_flex.exe and win_bison.exe link GNU M4 and gnulib, so both are
+    distributed under GPLv3+ even though flex's own sources are BSD. Scanners
+    and parsers you generate are unaffected
 
 ### version 2.5.25
   * upgrade win_bison to version 3.8.2

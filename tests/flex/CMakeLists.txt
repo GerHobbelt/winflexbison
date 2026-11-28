@@ -65,6 +65,17 @@ foreach(name ${FLEX_SIMPLE_TESTS})
         LABELS "flex")
 endforeach()
 
+# mem_nr.l and mem_r.l print pointers as `(long)ptrs[i].p`, which cuts off
+# the top 32 bits on x64 (C4311 x14). It is only their own debug output, and
+# both files are copies of upstream/flex/tests/. We turn the warning off here
+# so the files stay identical to upstream.
+# See docs/build-warnings-plan.md, Phase 5.
+if(MSVC)
+    foreach(name mem_nr mem_r)
+        target_compile_options(flextest_${name} PRIVATE /wd4311)
+    endforeach()
+endif()
+
 # ---------------------------------------------------------------------------
 # Phase 2: multi-file C exit-code tests. Each combines one or more generated
 # scanners (whose .l carries %option header="<stem>.h", so win_flex emits both
@@ -173,6 +184,10 @@ set_tests_properties(flex.header_file_flag PROPERTIES LABELS "flex")
 # against the SDK's own <stdint.h> (C4005). Recompile the already-generated
 # basic_nr.c a second time with that specific warning promoted to an error
 # -- the assertion IS the compile step succeeding.
+#
+# Note this C scanner never includes <stdint.h>, so nothing here can collide
+# and the test passes on its own. flex.flexint_h_stdint_cxx below is the one
+# that actually catches the bug.
 add_executable(flextest_flexint_h_stdint "${CMAKE_CURRENT_BINARY_DIR}/basic_nr.c")
 target_link_libraries(flextest_flexint_h_stdint PRIVATE winflexbison_common)
 target_include_directories(flextest_flexint_h_stdint PRIVATE "${CMAKE_SOURCE_DIR}/flex/src")
@@ -232,12 +247,6 @@ function(add_flex_cxx_test name)
         "${CMAKE_SOURCE_DIR}/common/misc"
         "${CMAKE_SOURCE_DIR}/flex/src"
         "${CMAKE_CURRENT_BINARY_DIR}")
-    # The root CMakeLists globally does -Dinline=__inline -Drestrict=__restrict
-    # for the C product; in C++ these macroize keywords (illegal, e.g. MSVC's
-    # <xkeycheck.h> and __declspec(restrict) in the CRT). Undefine them here.
-    if(MSVC)
-        target_compile_options(flextest_${name} PRIVATE /Uinline /Urestrict)
-    endif()
 
     set(input "")
     if(T_INPUT)
@@ -279,6 +288,34 @@ add_test(NAME flex.cxx_no_register_keyword
 set_tests_properties(flex.cxx_no_register_keyword PROPERTIES LABELS "flex")
 
 # ---------------------------------------------------------------------------
+# Issue #29, the C++ half. In C++ mode MSVC never defines __STDC_VERSION__, so
+# the generated scanner's FLEXINT_H block always took the non-C99 branch and
+# defined INT8_MIN and eight more limit macros. <iostream>, included a few
+# lines further down, pulls in the SDK's <stdint.h>, which defines them again
+# -- 9 x C4005 in every C++ scanner MSVC compiles. Fixed by moving the
+# typedefs into flex/src/flexint_shared.h and having the skeleton include that
+# instead of flexint.h, so generated scanners carry no limit macros at all.
+#
+# flex.flexint_h_stdint above pins the same warning on a C scanner, where no
+# <stdint.h> ever follows, so it passes trivially and never covered this path.
+# Compile the already-generated cxx_basic.cc a second time with C4005 promoted
+# to an error -- the assertion IS the compile step succeeding.
+add_executable(flextest_flexint_h_stdint_cxx "${CMAKE_CURRENT_BINARY_DIR}/cxx_basic.cc")
+target_include_directories(flextest_flexint_h_stdint_cxx PRIVATE
+    "${CMAKE_SOURCE_DIR}/common/misc"
+    "${CMAKE_SOURCE_DIR}/flex/src"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+if(MSVC)
+    target_compile_options(flextest_flexint_h_stdint_cxx PRIVATE /we4005)
+endif()
+add_test(NAME flex.flexint_h_stdint_cxx
+    COMMAND ${CMAKE_COMMAND}
+        -DTEST_EXE=$<TARGET_FILE:flextest_flexint_h_stdint_cxx>
+        "-DINPUT=${FLEX_CASES_DIR}/cxx_basic.txt"
+        -P "${FLEX_RUNNER}")
+set_tests_properties(flex.flexint_h_stdint_cxx PROPERTIES SKIP_RETURN_CODE 77 LABELS "flex")
+
+# ---------------------------------------------------------------------------
 # Issue #73: yyFlexLexer::LexerInput ended with `return yyin.gcount();`, and
 # gcount() is a std::streamsize -- 64-bit under MSVC x64 -- so returning it as
 # int warns C4244 (at the project's own /W3) in every C++ scanner. The read is
@@ -305,7 +342,7 @@ target_include_directories(flextest_cxx_batch PRIVATE
     "${CMAKE_SOURCE_DIR}/flex/src"
     "${CMAKE_CURRENT_BINARY_DIR}")
 if(MSVC)
-    target_compile_options(flextest_cxx_batch PRIVATE /Uinline /Urestrict /we4244)
+    target_compile_options(flextest_cxx_batch PRIVATE /we4244)
 endif()
 add_test(NAME flex.cxx_batch_lexer_input
     COMMAND ${CMAKE_COMMAND}
@@ -502,9 +539,6 @@ add_executable(flextest_cxx_yywrap "${CMAKE_CURRENT_BINARY_DIR}/cxx_yywrap.cc")
 target_include_directories(flextest_cxx_yywrap PRIVATE
     "${CMAKE_SOURCE_DIR}/common/misc"
     "${CMAKE_SOURCE_DIR}/flex/src")
-if(MSVC)
-    target_compile_options(flextest_cxx_yywrap PRIVATE /Uinline /Urestrict)
-endif()
 add_test(NAME flex.cxx_yywrap
     COMMAND ${CMAKE_COMMAND}
         -DTEST_EXE=$<TARGET_FILE:flextest_cxx_yywrap>
@@ -519,12 +553,12 @@ set_tests_properties(flex.cxx_yywrap PROPERTIES SKIP_RETURN_CODE 77 LABELS "flex
 # scanner, and a hand-written *_main.c. These exercise win_bison + win_flex
 # together, so they only register when the win_bison target is present.
 function(add_flex_bison_test name)
-    cmake_parse_arguments(T "" "" "EXTRA_COMPILE_OPTIONS" ${ARGN})
+    cmake_parse_arguments(T "" "" "EXTRA_COMPILE_OPTIONS;BISON_OPTIONS" ${ARGN})
     set(pgen "${CMAKE_CURRENT_BINARY_DIR}/${name}_parser.c")
     set(phdr "${CMAKE_CURRENT_BINARY_DIR}/${name}_parser.h")
     add_custom_command(
         OUTPUT  "${pgen}" "${phdr}"
-        COMMAND $<TARGET_FILE:win_bison> -d -p test -o "${name}_parser.c" "${FLEX_CASES_DIR}/${name}_parser.y"
+        COMMAND $<TARGET_FILE:win_bison> ${T_BISON_OPTIONS} -d -p test -o "${name}_parser.c" "${FLEX_CASES_DIR}/${name}_parser.y"
         DEPENDS win_bison "${FLEX_CASES_DIR}/${name}_parser.y" ${WFB_BISON_SKELETONS}
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
         COMMENT "bison: generating ${name}_parser.c/.h"
@@ -557,9 +591,16 @@ function(add_flex_bison_test name)
 endfunction()
 
 if(TARGET win_bison)
-    add_flex_bison_test(bison_nr)
-    add_flex_bison_test(bison_yylloc)
-    add_flex_bison_test(bison_yylval)
+    # These three .y files are copies of upstream/flex/tests/ and still use the
+    # old `%pure-parser`, so win_bison warns twice for each: -Wdeprecated and
+    # the -Wother "rerun with --update" note. We do not run --update, because
+    # then the files would differ from upstream. Turn both warnings off here.
+    # Our own core_yylex_wrapper_parser.y was changed to `%define api.pure`
+    # instead. See docs/build-warnings-plan.md, Phase 5.
+    set(WFB_UPSTREAM_GRAMMAR_OPTIONS -Wno-deprecated -Wno-other)
+    add_flex_bison_test(bison_nr     BISON_OPTIONS ${WFB_UPSTREAM_GRAMMAR_OPTIONS})
+    add_flex_bison_test(bison_yylloc BISON_OPTIONS ${WFB_UPSTREAM_GRAMMAR_OPTIONS})
+    add_flex_bison_test(bison_yylval BISON_OPTIONS ${WFB_UPSTREAM_GRAMMAR_OPTIONS})
 
     # Issue #8: size_t->int narrowing in yyuserAction()/yyfill() (C4267), and
     # yylex macro redefinition under an intermediate wrapper layer (C4005).
