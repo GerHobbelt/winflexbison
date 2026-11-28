@@ -21,10 +21,21 @@ Linux**; it is deliberately *not* part of the Windows `ctest` gate.
 
 ## Prerequisites (WSL, once)
 
+Run the installer (Debian/Ubuntu WSL):
+
 ```
-sudo apt-get install -y autoconf m4        # autom4te + m4
-# optional, to enable the compile tiers:
-sudo apt-get install -y build-essential    # gcc/g++ (C, C++ tiers)
+tests/bison-autotest/install-wsl-deps.sh              # required deps
+tests/bison-autotest/install-wsl-deps.sh --with-java-d # also the Java + D tiers
+```
+
+It installs `autoconf`/`m4` (build the testsuite), `build-essential` (C/C++
+tiers), `perl` (error-message normalization — without it many tests silently
+skip), and the reference `bison` (for `tests/bison/generate.sh` golden), then
+verifies everything. Manual equivalent:
+
+```
+sudo apt-get install -y autoconf m4 perl build-essential bison
+sudo apt-get install -y default-jdk gdc     # optional: Java + D tiers
 ```
 
 ## Running
@@ -36,17 +47,25 @@ tests/bison-autotest/run.sh -k input        # groups matching a keyword
 tests/bison-autotest/run.sh 1 2 3           # specific group numbers
 ```
 
-The compile / Java / D tiers auto-skip unless `CC` / `CXX` / `DC` / `CONF_JAVAC`
-are exported before running.
+Or drive it from Windows:
+
+```
+runtests.bat --with-autotest                 # CTest gate, then this suite
+cmake -B build -DWFB_WSL_AUTOTEST=ON ; ctest # this suite as a ctest test
+```
+
+`run.sh` auto-detects `gcc`/`g++` to enable the C/C++ tiers; the Java / D tiers
+skip unless `javac` / a D compiler are present.
 
 ## Normalization
 
-`win_bison.exe` differs cosmetically from a native `bison`: it reports its
-program name as `win_bison.exe` (GNU tools strip `.exe`) and may emit CR. The
-`bison` wrapper rewrites `win_bison.exe -> bison` and strips CR before the
-harness compares. Remaining failures are triaged case by case (path separators
-and a few genuine port behaviors, e.g. win_bison omits the echoed source line in
-caret diagnostics — the suite runs `-fno-caret`, as upstream's own harness does).
+`run.sh`'s `bison` wrapper makes win_bison behave like a native `bison` with no
+post-processing, via env vars forwarded through `WSLENV`: `BISON_PROGRAM_NAME=bison`
+(diagnostics say `bison:`) and `WINFLEXBISON_BINARY_OUTPUT=Y` (LF, not CRLF).
+Generated files are already LF via the `xfopen` binary-mode port fix. Env vars
+the tests set (`COLUMNS`, `YYFLAT`, `POSIXLY_CORRECT`, …) are also forwarded, and
+`@tb@` (a test token meaning a literal TAB) is substituted in the generated
+testsuite. The remaining differences are captured as documented xfails below.
 
 ## Expected failures (xfail)
 
@@ -64,9 +83,15 @@ defects, so the run exits 0 when only they (or nothing) fail:
 complaints emitted via `b4_cat`/`@complain` during macro-argument expansion do
 not reach `scan-skel`, so the diagnostics are dropped and the exit code is not
 set:
-- **54** (`input.at`) — C++ namespace reference errors.
 - **165** (`skeletons.at`) — Complaining during macro argument expansion.
 - **166** (`skeletons.at`) — Fatal errors make M4 exit immediately.
+
+*win_bison diagnostic byte-escaping difference* (locale/`quotearg`): high or
+invalid bytes (e.g. `0xFF`) are printed as `\xff` or raw rather than upstream's
+octal `\377`, because win_bison's Windows locale treats `0x80`–`0xFF` as
+printable:
+- **4** (`input.at`) — Invalid inputs.
+- **78** (`named-refs.at`) — Stray symbols in brackets.
 
 *Harness edge case*:
 - **124** (`output.at`) — the `$at_dir` test uses a perl in-place substitution
