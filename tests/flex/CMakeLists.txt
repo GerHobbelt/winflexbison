@@ -69,10 +69,17 @@ endforeach()
 # the top 32 bits on x64 (C4311 x14). It is only their own debug output, and
 # both files are copies of upstream/flex/tests/. We turn the warning off here
 # so the files stay identical to upstream.
+#
+# clang-cl needs the suppression spelled its own way: it does not map /wd4311
+# onto its equivalent warning, so under /WX the same casts came back as
+# -Wvoid-pointer-to-int-cast errors and broke the GitHub Actions build.
 # See docs/build-warnings-plan.md, Phase 5.
 if(MSVC)
     foreach(name mem_nr mem_r)
         target_compile_options(flextest_${name} PRIVATE /wd4311)
+        if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+            target_compile_options(flextest_${name} PRIVATE -Wno-void-pointer-to-int-cast)
+        endif()
     endforeach()
 endif()
 
@@ -278,13 +285,12 @@ add_flex_cxx_test(cxx_multiple_scanners
 # error on. Check the content of an already-generated C++ scanner rather than
 # adding a new fixture: cxx_basic.cc (from add_flex_cxx_test above) is built
 # with --wincompat like every other scanner in this suite.
-set(FLEX_CONTENT_CHECK_RUNNER "${CMAKE_CURRENT_SOURCE_DIR}/run_content_check.cmake")
 add_test(NAME flex.cxx_no_register_keyword
     COMMAND ${CMAKE_COMMAND}
         -DFILE=${CMAKE_CURRENT_BINARY_DIR}/cxx_basic.cc
         "-DPATTERN=[^A-Za-z0-9_]register[^A-Za-z0-9_]"
         -DEXPECT_MATCH=FALSE
-        -P "${FLEX_CONTENT_CHECK_RUNNER}")
+        -P "${WFB_CONTENT_CHECK}")
 set_tests_properties(flex.cxx_no_register_keyword PROPERTIES LABELS "flex")
 
 # ---------------------------------------------------------------------------
@@ -350,6 +356,57 @@ add_test(NAME flex.cxx_batch_lexer_input
         "-DINPUT=${FLEX_CASES_DIR}/cxx_basic.txt"
         -P "${FLEX_RUNNER}")
 set_tests_properties(flex.cxx_batch_lexer_input PROPERTIES
+    SKIP_RETURN_CODE 77 LABELS "flex")
+
+# ---------------------------------------------------------------------------
+# Issue #70: `%option c++ noyywrap header=...` produced a scanner that could
+# not be linked. flex writes its prolog once per OUTPUT STREAM, so the
+# `int yyFlexLexer::yywrap() { return 1; }` it emits when noyywrap is set went
+# into both the .cc and the generated header. Including that header from a
+# second translation unit gave the linker two definitions of the same symbol:
+#
+#   ScannerX.obj : error LNK2005: "public: virtual int __cdecl
+#                  yyFlexLexer::yywrap(void)" already defined in main.obj
+#
+# Fixed in b2d5968 (2021-01-07) by emitting `inline` (flex/src/main.c), which
+# makes the duplicate legal -- the two definitions are byte-identical, so the
+# linker folds them. That is a deliberate divergence from upstream flex, which
+# still emits no `inline`; see westes/flex#472 and the port-change catalog.
+# One word in a string literal is exactly what a re-vendor silently reverts,
+# and until now nothing in the suite noticed.
+#
+# It takes all three options together, which is why no existing case covered
+# it: cxx_basic.ll has c++ and noyywrap but no header and keeps its main in
+# the same file, and the header_* cases are C, where no yyFlexLexer exists.
+#
+# The assertion IS the link step succeeding -- a regression here fails the
+# build, not the test run. Running the binary afterwards only confirms it is
+# sane. The scanner declares its own header via %option header=, so win_flex
+# writes it into the build dir (hence WORKING_DIRECTORY); both outputs are
+# declared so CMake regenerates them when the fixture changes.
+add_custom_command(
+    OUTPUT  "${CMAKE_CURRENT_BINARY_DIR}/cxx_noyywrap_header.cc"
+            "${CMAKE_CURRENT_BINARY_DIR}/cxx_noyywrap_header.hpp"
+    COMMAND $<TARGET_FILE:win_flex> --wincompat
+            -o "cxx_noyywrap_header.cc"
+            "${FLEX_CASES_DIR}/cxx_noyywrap_header.ll"
+    DEPENDS win_flex "${FLEX_CASES_DIR}/cxx_noyywrap_header.ll"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    COMMENT "flex(c++): generating cxx_noyywrap_header.cc/.hpp"
+    VERBATIM)
+add_executable(flextest_cxx_noyywrap_header
+    "${CMAKE_CURRENT_BINARY_DIR}/cxx_noyywrap_header.cc"
+    "${FLEX_CASES_DIR}/cxx_noyywrap_header_main.cc")
+target_include_directories(flextest_cxx_noyywrap_header PRIVATE
+    "${CMAKE_SOURCE_DIR}/common/misc"
+    "${CMAKE_SOURCE_DIR}/flex/src"
+    "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME flex.cxx_noyywrap_header
+    COMMAND ${CMAKE_COMMAND}
+        -DTEST_EXE=$<TARGET_FILE:flextest_cxx_noyywrap_header>
+        "-DINPUT=${FLEX_CASES_DIR}/cxx_noyywrap_header.txt"
+        -P "${FLEX_RUNNER}")
+set_tests_properties(flex.cxx_noyywrap_header PROPERTIES
     SKIP_RETURN_CODE 77 LABELS "flex")
 
 # ---------------------------------------------------------------------------

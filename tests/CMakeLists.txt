@@ -35,6 +35,29 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_BINARY_DIR}/bin")
 option(WFB_TESTS_WERROR "Treat warnings as errors in the test targets" ON)
 if(MSVC AND WFB_TESTS_WERROR)
     add_compile_options(/WX)
+
+    # clang-cl warns at its default level about things MSVC never mentions, and
+    # every such warning in this directory comes from upstream rather than from
+    # our tools generating worse code -- so /WX must not fail on them. The list
+    # below is the complete set, taken from a full clang-cl build with
+    # WFB_TESTS_WERROR=OFF; if a re-vendor adds a new one, inventory it the same
+    # way instead of guessing.
+    #
+    #   misleading-indentation        how flex lays out its generated REJECT and
+    #                                 line-number code (49 targets)
+    #   unused-but-set-variable       `fp` in header_r_main.c/top_main.c, read
+    #                                 only inside assert(), so NDEBUG makes it
+    #                                 look dead; yynerrs_ in bison's C++ skeleton
+    #   unneeded-internal-declaration flex emits input/yyinput whether the
+    #   unused-function                scanner calls them or not (MSVC's C4505 is
+    #                                 off at /W3, so only clang-cl sees these)
+    if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        add_compile_options(
+            -Wno-misleading-indentation
+            -Wno-unused-but-set-variable
+            -Wno-unneeded-internal-declaration
+            -Wno-unused-function)
+    endif()
 endif()
 
 # win_bison reads its skeletons from bison/data/ at run time, so a generated
@@ -48,6 +71,12 @@ endif()
 # Plain GLOB, no CONFIGURE_DEPENDS: content changes are what matter here, and
 # they are caught. Adding or removing a skeleton file needs a re-run of cmake.
 file(GLOB_RECURSE WFB_BISON_SKELETONS "${CMAKE_SOURCE_DIR}/bison/data/*")
+
+# "The generated file must (not) contain this" assertion, used by both the flex
+# and the bison suite -- the only way to test output we cannot compile here (a
+# C++-only construct, a D parser on a worker without a D compiler). It lived in
+# tests/flex/ while flex was its only user. See run_content_check.cmake.
+set(WFB_CONTENT_CHECK "${CMAKE_CURRENT_SOURCE_DIR}/run_content_check.cmake")
 
 add_subdirectory(flex)
 add_subdirectory(bison)
