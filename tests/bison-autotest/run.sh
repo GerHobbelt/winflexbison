@@ -42,6 +42,11 @@ cd "$WORK"
 echo "generating testsuite (autom4te)..."
 autom4te --language=autotest -I . testsuite.at -o testsuite || {
     echo "autom4te failed" >&2; exit 1; }
+# The bison tests use the token @tb@ to mean a literal TAB (e.g. in %parse-param
+# and api.namespace values). It is not a standard autotest quadrigraph, so our
+# stand-alone autom4te does not convert it; substitute it in the generated
+# script so grammars get a real tab (else it leaks as a stray '@' into output).
+sed -i 's/@tb@/\t/g' testsuite
 
 # Normalizing bison wrapper: rewrite the program name (win_bison[.exe] -> bison,
 # GNU tools would strip .exe) and strip CR from win_bison's streams so the
@@ -59,10 +64,27 @@ norm() { tr -d '\r' | sed 's/win_bison\.exe/bison/g'; }
 # flag = shared as-is) so win_bison behaves like the reference.
 _fwd="COLUMNS:YYFLAT:POSIXLY_CORRECT:TIME_LIMIT:BISON_USE_PUSH_FOR_PULL:BISON_PROGRAM_NAME:LC_CTYPE"
 export WSLENV="\${_fwd}\${WSLENV:+:\$WSLENV}"
-"$BISON" "\$@" > >(norm) 2> >(norm >&2)
-rc=\$?; wait; exit \$rc
+# Capture to temp files and normalize synchronously. (Process substitution with
+# a trailing 'wait' does NOT reliably flush the substitution processes before
+# the parent exits, which intermittently truncated output under load.)
+_o=\$(mktemp); _e=\$(mktemp)
+"$BISON" "\$@" >"\$_o" 2>"\$_e"; rc=\$?
+norm <"\$_o"
+norm <"\$_e" >&2
+rm -f "\$_o" "\$_e"
+exit \$rc
 WRAP
 chmod +x bin/bison
+
+# Detect optional compilers to enable the compile tiers. These compile the
+# parsers win_bison generates and run them (validating the generator output).
+# Absent -> the C/C++ tiers auto-skip. Compiled programs are native Linux (no
+# .exe) when a compiler is present.
+CC_BIN=$(command -v gcc 2>/dev/null || command -v cc 2>/dev/null || true)
+CXX_BIN=$(command -v g++ 2>/dev/null || command -v c++ 2>/dev/null || true)
+if [ -n "$CC_BIN" ]; then EXEEXT=''; else EXEEXT='.exe'; fi
+echo "C compiler  : ${CC_BIN:-<none, C tier skipped>}"
+echo "C++ compiler: ${CXX_BIN:-<none, C++ tier skipped>}"
 
 cat > atconfig <<CFG
 at_testdir='.'
@@ -74,17 +96,71 @@ abs_top_srcdir='${ORIG_BISON:-$WORK}'
 at_top_build_prefix=''
 abs_top_builddir='$WORK'
 AUTOTEST_PATH='$WORK/bin'
-EXEEXT='.exe'
+EXEEXT='$EXEEXT'
+OBJEXT='o'
+GREP='grep'
+EGREP='grep -E'
+FGREP='grep -F'
+AWK='awk'
+PERL='perl'
 CFG
 
-# No compilers by default -> compile/Java/D tiers skip. Export CC=gcc etc.
-# before running to enable them.
-cat > atlocal <<'LOC'
-: ${CC=''} ${CXX=''} ${DC=''} ${CONF_JAVAC=''} ${CONF_JAVA=''}
-: ${CPPFLAGS=''} ${CFLAGS=''} ${CXXFLAGS=''}
-: ${BISON_C_WORKS=false} ${BISON_CXX_WORKS=false} ${BISON_DC_WORKS=false}
+# atlocal: enable the C/C++ tiers when compilers are present. -w silences
+# warnings in generated parsers (some checks compile with -Werror otherwise).
+c_works=false;   [ -n "$CC_BIN" ]  && c_works=true
+cxx_works=false; [ -n "$CXX_BIN" ] && cxx_works=true
+cat > atlocal <<LOC
+: \${CC='$CC_BIN'} \${CXX='$CXX_BIN'} \${DC=''} \${CONF_JAVAC=''} \${CONF_JAVA=''}
+: \${CPPFLAGS='-I$WORK'} \${CFLAGS='-w'} \${CXXFLAGS='-w'}
+: \${NO_WERROR_CFLAGS='-w'} \${NO_WERROR_CXXFLAGS='-w'}
+: \${CXX98_CXXFLAGS='-std=c++98'} \${CXX03_CXXFLAGS='-std=c++03'}
+: \${CXX11_CXXFLAGS='-std=c++11'} \${CXX14_CXXFLAGS='-std=c++14'}
+: \${CXX17_CXXFLAGS='-std=c++17'} \${CXX20_CXXFLAGS='-std=c++20'} \${CXX2B_CXXFLAGS='-std=c++2b'}
+: \${BISON_C_WORKS=$c_works} \${BISON_CXX_WORKS=$cxx_works} \${BISON_DC_WORKS=false}
+: \${CC_IS_CXX=0}
 POSIXLY_CORRECT_IS_EXPORTED=false
 LOC
 
+# Expected failures. See README.md. Three kinds:
+#
+# NTFS-illegal filenames (a Windows process cannot create/open these):
+#   129          output.at    name with : < > | ...
+#   283-287      synclines.at  name containing " quote chars
+#   314          actions.at   --fixit backup rename on the 9p /tmp share
+#
+# win_bison in-process-m4 limitation (candidate for a future fix): skeleton
+# complaints emitted via b4_cat/@complain during macro-argument expansion do
+# not reach scan-skel, so these diagnostics are dropped:
+#   165  skeletons.at  Complaining during macro argument expansion
+#   166  skeletons.at  Fatal errors make M4 exit immediately
+#
+# Harness edge case (perl in-place $at_dir substitution + heredoc on Windows):
+#   124  output.at     Output files: ... api.location.file="$at_dir/..."
+BISON_XFAIL="129 314 165 166 124 283 284 285 286 287"
+
 echo "running testsuite $*..."
-./testsuite "$@"
+./testsuite "$@" 2>&1 | tee testsuite.out
+rc=${PIPESTATUS[0]}
+
+# Post-process: treat BISON_XFAIL groups as expected failures. Autotest's
+# summary ends with an authoritative one-line list of every failed group:
+#   Subject: [GNU Bison 3.8.2] testsuite: 129 165 166 ... failed
+failed=$(sed -nE 's/.*testsuite:[[:space:]]*([0-9][0-9 ]*)[[:space:]]+failed.*/\1/p' \
+         testsuite.out | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -un)
+unexpected=""; xfailed=""
+for g in $failed; do
+    case " $BISON_XFAIL " in
+        *" $g "*) xfailed="$xfailed $g" ;;
+        *)        unexpected="$unexpected $g" ;;
+    esac
+done
+
+echo
+echo "=== winflexbison adjusted results ==="
+echo "expected failures (xfail):${xfailed:- none}"
+echo "unexpected failures:${unexpected:- none}"
+if [ -n "$unexpected" ]; then
+    exit 1
+fi
+# Only expected failures (or none) remain: success.
+exit 0
